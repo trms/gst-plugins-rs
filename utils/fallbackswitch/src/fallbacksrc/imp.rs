@@ -92,6 +92,7 @@ struct Settings {
     buffer_duration: i64,
     immediate_fallback: bool,
     manual_unblock: bool,
+    keep_timeline_on_rebuffer: bool,
     video_caps: gst::Caps,
     audio_caps: gst::Caps,
     dummy_video_caps: gst::Caps,
@@ -120,6 +121,7 @@ impl Default for Settings {
             buffer_duration: -1,
             immediate_fallback: false,
             manual_unblock: false,
+            keep_timeline_on_rebuffer: false,
             video_caps,
             audio_caps,
             dummy_video_caps: gst::Caps::new_any(),
@@ -155,6 +157,8 @@ struct OutputBranch {
     source_srcpad: gst::Pad,
     // blocking pad probe on the source pad of the source queue
     source_srcpad_block: Option<Block>,
+    // whether the initial pad offset has been applied on the queue source pad
+    offset_applied: bool,
     // event pad probe on the source pad of the source bin, listening for EOS
     eos_probe: Option<gst::PadProbeId>,
 
@@ -422,6 +426,12 @@ impl ObjectImpl for FallbackSrc {
                     .default_value(false)
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecBoolean::builder("keep-timeline-on-rebuffer")
+                    .nick("Keep timeline on rebuffer")
+                    .blurb("When the main source unblocks after buffering mid-stream, keep the existing pad offset instead of re-anchoring to the current running time. Data delayed by the stall then arrives late and is forwarded immediately, catching up to live instead of adding the stall as permanent latency")
+                    .default_value(false)
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecBoolean::builder("immediate-fallback")
                     .nick("Immediate fallback")
                     .blurb("Forward the fallback streams immediately at startup, when the primary streams are slow to start up and immediate output is required")
@@ -642,6 +652,18 @@ impl ObjectImpl for FallbackSrc {
                 );
                 settings.immediate_fallback = new_value;
             }
+            "keep-timeline-on-rebuffer" => {
+                let mut settings = self.settings.lock();
+                let new_value = value.get().expect("type checked upstream");
+                gst::info!(
+                    CAT,
+                    imp = self,
+                    "Changing keep-timeline-on-rebuffer from {:?} to {:?}",
+                    settings.keep_timeline_on_rebuffer,
+                    new_value,
+                );
+                settings.keep_timeline_on_rebuffer = new_value;
+            }
             "manual-unblock" => {
                 let mut settings = self.settings.lock();
                 let new_value = value.get().expect("type checked upstream");
@@ -824,6 +846,10 @@ impl ObjectImpl for FallbackSrc {
             "manual-unblock" => {
                 let settings = self.settings.lock();
                 settings.manual_unblock.to_value()
+            }
+            "keep-timeline-on-rebuffer" => {
+                let settings = self.settings.lock();
+                settings.keep_timeline_on_rebuffer.to_value()
             }
             "dummy-video-caps" | "fallback-video-caps" => {
                 let settings = self.settings.lock();
@@ -2561,6 +2587,7 @@ impl FallbackSrc {
         *branch_storage = Some(OutputBranch {
             source_srcpad: pad.clone(),
             source_srcpad_block,
+            offset_applied: false,
             eos_probe: Some(eos_probe),
             clocksync,
             converters,
@@ -2868,6 +2895,28 @@ impl FallbackSrc {
             }
         }
 
+        let keep_timeline = !fallback_source
+            && state.settings.keep_timeline_on_rebuffer
+            && branches.iter().all(|b| {
+                b.offset_applied || b.source_srcpad.pad_flags().contains(gst::PadFlags::EOS)
+            });
+
+        if keep_timeline {
+            gst::debug!(
+                CAT,
+                imp = self,
+                "Unblocking at {} after rebuffering, keeping existing pad offsets",
+                current_running_time,
+            );
+            for branch in branches.iter_mut() {
+                if let Some(block) = branch.source_srcpad_block.take() {
+                    block.pad.remove_probe(block.probe_id);
+                    block.pad.remove_probe(block.qos_probe_id);
+                }
+            }
+            return;
+        }
+
         let offset = min_running_time.map(|min_running_time| {
             if current_running_time > min_running_time {
                 (current_running_time - min_running_time).nseconds() as i64
@@ -2892,6 +2941,7 @@ impl FallbackSrc {
 
                 if !is_eos && let Some(offset) = offset {
                     block.pad.set_offset(offset);
+                    branch.offset_applied = true;
                 }
                 block.pad.remove_probe(block.probe_id);
                 block.pad.remove_probe(block.qos_probe_id);
