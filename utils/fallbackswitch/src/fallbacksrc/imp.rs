@@ -4031,6 +4031,13 @@ impl FallbackSrc {
                 }
             })
         {
+            // The selection can replace the stream on an existing branch,
+            // whether it is blocked or not, and a replacement stream
+            // restarts its timeline: re-anchor on unblocking instead of
+            // treating it as a rebuffering of the previous stream with an
+            // offset that is now obsolete.
+            branch.offset_applied = false;
+
             if branch.source_srcpad_block.is_none() {
                 branch.source_srcpad_block = Some(self.add_pad_probe(
                     &branch.source_srcpad,

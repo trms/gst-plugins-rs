@@ -215,6 +215,9 @@ struct SinkState {
     caps_info: CapsInfo,
 
     current_running_time: Option<gst::ClockTime>,
+    /// PTS and running time of the last raw buffer that was seen before the
+    /// output position and did not switch the pad to active
+    last_stale_running_time: Option<(gst::ClockTime, gst::ClockTime)>,
     flushing: bool,
     clock_id: Option<gst::SingleShotClockId>,
     /// true if the sink pad has received eos
@@ -230,6 +233,7 @@ impl Default for SinkState {
             caps_info: CapsInfo::None,
 
             current_running_time: gst::ClockTime::NONE,
+            last_stale_running_time: None,
             flushing: false,
             clock_id: None,
             eos: false,
@@ -240,6 +244,7 @@ impl Default for SinkState {
 impl SinkState {
     fn flush_start(&mut self) {
         self.flushing = true;
+        self.last_stale_running_time = None;
         if let Some(clock_id) = self.clock_id.take() {
             clock_id.unschedule();
         }
@@ -662,7 +667,7 @@ impl FallbackSwitch {
             return Err(gst::FlowError::Eos);
         }
 
-        let mut buffer = {
+        let (mut buffer, raw_pad, start_running_time, end_running_time) = {
             let pad_state = pad_imp.state.lock();
             trace!(
                 CAT,
@@ -671,18 +676,19 @@ impl FallbackSwitch {
                 buffer,
                 pad_state.segment,
             );
-            match pad_state.clip_buffer(buffer) {
-                Some(buffer) => buffer,
-                None => {
-                    log!(
-                        CAT,
-                        obj = pad,
-                        "Dropping raw buffer completely out of segment",
-                    );
+            let Some(buffer) = pad_state.clip_buffer(buffer) else {
+                log!(
+                    CAT,
+                    obj = pad,
+                    "Dropping raw buffer completely out of segment",
+                );
 
-                    return Ok(gst::FlowSuccess::Ok);
-                }
-            }
+                return Ok(gst::FlowSuccess::Ok);
+            };
+            let raw_pad = !matches!(pad_state.caps_info, CapsInfo::None);
+            let (start_running_time, end_running_time) = pad_state.get_sync_time(&buffer);
+
+            (buffer, raw_pad, start_running_time, end_running_time)
         };
 
         /* There are 4 cases coming in:
@@ -721,16 +727,116 @@ impl FallbackSwitch {
                 state.first = false;
             }
 
+            /* Raw buffers that start before the output position would be
+             * dropped as trailing below anyway. Switching to their pad would
+             * take over from an output that is working without producing
+             * anything, e.g. while a higher-priority source that stalled and
+             * kept its offsets delivers a stale backlog after recovering:
+             * keep the current pad until this pad's data has caught up.
+             * A switch triggered by the output timing out must stay possible,
+             * the first buffers of the takeover start behind the jumped output
+             * position.
+             *
+             * A source that merely runs behind the output would however
+             * never become active again: all of its buffers start behind the
+             * output position and the fallback keeps producing, so the output
+             * never times out. If a suppressed buffer is followed within one
+             * timeout by another buffer that starts later, whose stream time
+             * advances no faster than real time, and that at its observed
+             * pace stops trailing the output position within one timeout,
+             * then this pad's stream is flowing again: allow the switch.
+             * A measurement pair further apart than a timeout could span an
+             * arbitrarily long stall and would show its average rate rather
+             * than the current flow, so it is rejected and the newer buffer
+             * starts a fresh measurement. A catch-up burst of a
+             * backlog advances its stream time faster than real time, and a
+             * stream that advances too slowly or starts too far behind the
+             * output would freeze the output for longer than a timeout takes
+             * to take over from it; all of them stay suppressed. This also
+             * implies starting no further behind the output than a timeout.
+             * The first buffer after a switch may still be dropped as trailing
+             * but the following ones advance the output. The running time can
+             * also move backwards, e.g. across a pause that re-anchored the
+             * base time: such samples do not continue the stream and are
+             * replaced by newly suppressed ones.
+             */
+            if switch_to_pad
+                && raw_pad
+                && !state.timed_out
+                && start_running_time
+                    .opt_lt(state.output_running_time)
+                    .unwrap_or(false)
+            {
+                let last_stale_running_time = pad_imp.state.lock().last_stale_running_time;
+                let now_running_time = match (self.obj().clock(), self.obj().base_time()) {
+                    (Some(clock), Some(base_time)) => clock.time().checked_sub(base_time),
+                    _ => None,
+                };
+                let flowing_again = last_stale_running_time
+                    .zip(
+                        start_running_time
+                            .zip(now_running_time)
+                            .zip(state.output_running_time),
+                    )
+                    .is_some_and(|((last_start, last_now), ((start, now), output_time))| {
+                        /* checked: the running time may have moved
+                         * backwards since the last suppressed buffer */
+                        start > last_start
+                            && now.checked_sub(last_now).is_some_and(|now_delta| {
+                                /* Multiplied in u128 to avoid overflow, and
+                                 * without division to avoid rounding. Clock
+                                 * jitter can reject a sample but every
+                                 * rejection reseeds the measurement, so it
+                                 * delays the switch without preventing it. */
+                                let stream_delta = start - last_start;
+                                /* The sample pair must be within one
+                                 * timeout: the pad must have delivered data
+                                 * recently enough for the pair to show live
+                                 * flow rather than a stall's average rate,
+                                 * matching the health definition. */
+                                now_delta <= settings.timeout
+                                    && stream_delta <= now_delta
+                                    && (output_time.saturating_sub(start).nseconds() as u128)
+                                        * now_delta.nseconds() as u128
+                                        <= stream_delta.nseconds() as u128
+                                            * settings.timeout.nseconds() as u128
+                            })
+                    });
+
+                if flowing_again {
+                    log!(
+                        CAT,
+                        obj = pad,
+                        "Buffer {:?} continues the pad's stream in real time, switching to pad",
+                        buffer,
+                    );
+                } else {
+                    log!(
+                        CAT,
+                        obj = pad,
+                        "Buffer {:?} starts before output running time {}, not switching to pad",
+                        buffer,
+                        state.output_running_time.display(),
+                    );
+                    switch_to_pad = false;
+                    if let Some((start_running_time, now_running_time)) =
+                        start_running_time.zip(now_running_time)
+                    {
+                        pad_imp.state.lock().last_stale_running_time =
+                            Some((start_running_time, now_running_time));
+                    }
+                }
+            }
+
             if switch_to_pad {
                 state.timed_out = false;
+                pad_imp.state.lock().last_stale_running_time = None;
                 self.set_active_pad(&mut state, pad);
                 is_active = true;
             }
         }
 
         let mut pad_state = pad_imp.state.lock();
-        let raw_pad = !matches!(pad_state.caps_info, CapsInfo::None);
-        let (start_running_time, end_running_time) = pad_state.get_sync_time(&buffer);
 
         if let Some(running_time) = start_running_time {
             pad_state.current_running_time = Some(running_time);
@@ -771,6 +877,18 @@ impl FallbackSwitch {
             is_active
         );
 
+        /* Raw buffers that start before the output position can never be
+         * pushed without a gap, same as on the active pad below. Waiting
+         * until their end has timed out before dropping them would stall
+         * this pad's stream and delay the recovery of newer buffers behind
+         * them, so treat them as trailing right away.
+         */
+        let trailing_running_time = if raw_pad {
+            start_running_time
+        } else {
+            end_running_time
+        };
+
         #[allow(clippy::blocks_in_conditions)]
         let output_clockid = if is_active {
             pad_state.schedule_clock(
@@ -780,9 +898,8 @@ impl FallbackSwitch {
                 state.upstream_latency + settings.latency,
             )
         } else if state.output_running_time.is_some()
-            && end_running_time.is_some_and(|end_running_time| {
-                end_running_time < state.output_running_time.unwrap()
-            })
+            && trailing_running_time
+                .is_some_and(|running_time| running_time < state.output_running_time.unwrap())
         {
             if raw_pad {
                 log!(
