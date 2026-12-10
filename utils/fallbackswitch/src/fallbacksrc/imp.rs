@@ -1005,10 +1005,8 @@ impl ElementImpl for FallbackSrc {
         gst::debug!(CAT, imp = self, "Changing state {:?}", transition);
 
         match transition {
-            gst::StateChange::NullToReady => {
-                self.start()?;
-            }
             gst::StateChange::ReadyToPaused => {
+                self.start()?;
                 self.post_initial_collection()?;
 
                 if let Some(parent) = self.obj().parent()
@@ -1044,7 +1042,14 @@ impl ElementImpl for FallbackSrc {
             gst::StateChange::ReadyToPaused
             | gst::StateChange::PausedToPaused
             | gst::StateChange::PlayingToPaused => Ok(gst::StateChangeSuccess::NoPreroll),
-            gst::StateChange::ReadyToNull => {
+            // Tear the source graph down again when leaving PAUSED. Move the
+            // source bins to NULL first so that stop() never disposes them
+            // while they are still in READY. The ReadyToNull case is a safety
+            // net in case a ReadyToPaused transition failed and left a started
+            // state behind (stop() is a no-op otherwise).
+            gst::StateChange::PausedToReady | gst::StateChange::ReadyToNull => {
+                self.change_source_state(gst::StateChange::ReadyToNull, false);
+                self.change_source_state(gst::StateChange::ReadyToNull, true);
                 self.stop();
                 Ok(gst::StateChangeSuccess::Success)
             }
@@ -1647,6 +1652,10 @@ impl FallbackSrc {
 
     /// Sets everything up, but doesn't create any outputs.
     /// That happens in ReadyToPaused, when post_initial_collection() is called.
+    ///
+    /// Called from READY to PAUSED (and not NULL to READY) so that the settings
+    /// snapshot taken here includes changes to all `mutable_ready` properties
+    /// made while in READY.
     fn start(&self) -> Result<(), gst::StateChangeError> {
         gst::debug!(CAT, imp = self, "Starting");
         let mut state_guard = self.state.lock();
