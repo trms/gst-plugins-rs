@@ -44,6 +44,8 @@ struct Stats {
     last_fallback_retry_reason: RetryReason,
     buffering_percent: i32,
     fallback_buffering_percent: i32,
+    last_error_message: Option<String>,
+    last_fallback_error_message: Option<String>,
 }
 
 impl Default for Stats {
@@ -55,6 +57,8 @@ impl Default for Stats {
             last_fallback_retry_reason: RetryReason::None,
             buffering_percent: 100,
             fallback_buffering_percent: 100,
+            last_error_message: None,
+            last_fallback_error_message: None,
         }
     }
 }
@@ -74,6 +78,11 @@ impl Stats {
                 "fallback-buffering-percent",
                 self.fallback_buffering_percent,
             )
+            .field_if_some("last-error-message", self.last_error_message.as_deref())
+            .field_if_some(
+                "last-fallback-error-message",
+                self.last_fallback_error_message.as_deref(),
+            )
             .build()
     }
 }
@@ -92,6 +101,7 @@ struct Settings {
     buffer_duration: i64,
     immediate_fallback: bool,
     manual_unblock: bool,
+    keep_timeline_on_rebuffer: bool,
     video_caps: gst::Caps,
     audio_caps: gst::Caps,
     dummy_video_caps: gst::Caps,
@@ -120,6 +130,7 @@ impl Default for Settings {
             buffer_duration: -1,
             immediate_fallback: false,
             manual_unblock: false,
+            keep_timeline_on_rebuffer: false,
             video_caps,
             audio_caps,
             dummy_video_caps: gst::Caps::new_any(),
@@ -155,6 +166,8 @@ struct OutputBranch {
     source_srcpad: gst::Pad,
     // blocking pad probe on the source pad of the source queue
     source_srcpad_block: Option<Block>,
+    // whether the initial pad offset has been applied on the queue source pad
+    offset_applied: bool,
     // event pad probe on the source pad of the source bin, listening for EOS
     eos_probe: Option<gst::PadProbeId>,
 
@@ -422,6 +435,12 @@ impl ObjectImpl for FallbackSrc {
                     .default_value(false)
                     .mutable_ready()
                     .build(),
+                glib::ParamSpecBoolean::builder("keep-timeline-on-rebuffer")
+                    .nick("Keep timeline on rebuffer")
+                    .blurb("When the main source unblocks after buffering mid-stream, keep the existing pad offset instead of re-anchoring to the current running time. Data delayed by the stall then arrives late and is forwarded immediately, catching up to live instead of adding the stall as permanent latency")
+                    .default_value(false)
+                    .mutable_ready()
+                    .build(),
                 glib::ParamSpecBoolean::builder("immediate-fallback")
                     .nick("Immediate fallback")
                     .blurb("Forward the fallback streams immediately at startup, when the primary streams are slow to start up and immediate output is required")
@@ -642,6 +661,18 @@ impl ObjectImpl for FallbackSrc {
                 );
                 settings.immediate_fallback = new_value;
             }
+            "keep-timeline-on-rebuffer" => {
+                let mut settings = self.settings.lock();
+                let new_value = value.get().expect("type checked upstream");
+                gst::info!(
+                    CAT,
+                    imp = self,
+                    "Changing keep-timeline-on-rebuffer from {:?} to {:?}",
+                    settings.keep_timeline_on_rebuffer,
+                    new_value,
+                );
+                settings.keep_timeline_on_rebuffer = new_value;
+            }
             "manual-unblock" => {
                 let mut settings = self.settings.lock();
                 let new_value = value.get().expect("type checked upstream");
@@ -825,6 +856,10 @@ impl ObjectImpl for FallbackSrc {
                 let settings = self.settings.lock();
                 settings.manual_unblock.to_value()
             }
+            "keep-timeline-on-rebuffer" => {
+                let settings = self.settings.lock();
+                settings.keep_timeline_on_rebuffer.to_value()
+            }
             "dummy-video-caps" | "fallback-video-caps" => {
                 let settings = self.settings.lock();
                 settings.dummy_video_caps.to_value()
@@ -979,10 +1014,8 @@ impl ElementImpl for FallbackSrc {
         gst::debug!(CAT, imp = self, "Changing state {:?}", transition);
 
         match transition {
-            gst::StateChange::NullToReady => {
-                self.start()?;
-            }
             gst::StateChange::ReadyToPaused => {
+                self.start()?;
                 self.post_initial_collection()?;
 
                 if let Some(parent) = self.obj().parent()
@@ -1018,7 +1051,14 @@ impl ElementImpl for FallbackSrc {
             gst::StateChange::ReadyToPaused
             | gst::StateChange::PausedToPaused
             | gst::StateChange::PlayingToPaused => Ok(gst::StateChangeSuccess::NoPreroll),
-            gst::StateChange::ReadyToNull => {
+            // Tear the source graph down again when leaving PAUSED. Move the
+            // source bins to NULL first so that stop() never disposes them
+            // while they are still in READY. The ReadyToNull case is a safety
+            // net in case a ReadyToPaused transition failed and left a started
+            // state behind (stop() is a no-op otherwise).
+            gst::StateChange::PausedToReady | gst::StateChange::ReadyToNull => {
+                self.change_source_state(gst::StateChange::ReadyToNull, false);
+                self.change_source_state(gst::StateChange::ReadyToNull, true);
                 self.stop();
                 Ok(gst::StateChangeSuccess::Success)
             }
@@ -1621,6 +1661,10 @@ impl FallbackSrc {
 
     /// Sets everything up, but doesn't create any outputs.
     /// That happens in ReadyToPaused, when post_initial_collection() is called.
+    ///
+    /// Called from READY to PAUSED (and not NULL to READY) so that the settings
+    /// snapshot taken here includes changes to all `mutable_ready` properties
+    /// made while in READY.
     fn start(&self) -> Result<(), gst::StateChangeError> {
         gst::debug!(CAT, imp = self, "Starting");
         let mut state_guard = self.state.lock();
@@ -2561,6 +2605,7 @@ impl FallbackSrc {
         *branch_storage = Some(OutputBranch {
             source_srcpad: pad.clone(),
             source_srcpad_block,
+            offset_applied: false,
             eos_probe: Some(eos_probe),
             clocksync,
             converters,
@@ -2868,6 +2913,28 @@ impl FallbackSrc {
             }
         }
 
+        let keep_timeline = !fallback_source
+            && state.settings.keep_timeline_on_rebuffer
+            && branches.iter().all(|b| {
+                b.offset_applied || b.source_srcpad.pad_flags().contains(gst::PadFlags::EOS)
+            });
+
+        if keep_timeline {
+            gst::debug!(
+                CAT,
+                imp = self,
+                "Unblocking at {} after rebuffering, keeping existing pad offsets",
+                current_running_time,
+            );
+            for branch in branches.iter_mut() {
+                if let Some(block) = branch.source_srcpad_block.take() {
+                    block.pad.remove_probe(block.probe_id);
+                    block.pad.remove_probe(block.qos_probe_id);
+                }
+            }
+            return;
+        }
+
         let offset = min_running_time.map(|min_running_time| {
             if current_running_time > min_running_time {
                 (current_running_time - min_running_time).nseconds() as i64
@@ -2892,6 +2959,7 @@ impl FallbackSrc {
 
                 if !is_eos && let Some(offset) = offset {
                     block.pad.set_offset(offset);
+                    branch.offset_applied = true;
                 }
                 block.pad.remove_probe(block.probe_id);
                 block.pad.remove_probe(block.qos_probe_id);
@@ -3963,6 +4031,13 @@ impl FallbackSrc {
                 }
             })
         {
+            // The selection can replace the stream on an existing branch,
+            // whether it is blocked or not, and a replacement stream
+            // restarts its timeline: re-anchor on unblocking instead of
+            // treating it as a rebuffering of the previous stream with an
+            // offset that is now obsolete.
+            branch.offset_applied = false;
+
             if branch.source_srcpad_block.is_none() {
                 branch.source_srcpad_block = Some(self.add_pad_probe(
                     &branch.source_srcpad,
@@ -4000,7 +4075,13 @@ impl FallbackSrc {
             m.error()
         );
 
+        let message = match m.debug() {
+            Some(debug) => format!("{}: {} ({})", src.name(), m.error(), debug),
+            None => format!("{}: {}", src.name(), m.error()),
+        };
+
         if src == &state.source.bin || src.has_as_ancestor(&state.source.bin) {
+            state.stats.last_error_message = Some(message);
             self.handle_source_error(state, RetryReason::Error, false);
             drop(state_guard);
             self.obj().notify("status");
@@ -4012,6 +4093,7 @@ impl FallbackSrc {
         if let Some(ref source) = state.fallback_source
             && (src == &source.bin || src.has_as_ancestor(&source.bin))
         {
+            state.stats.last_fallback_error_message = Some(message);
             self.handle_source_error(state, RetryReason::Error, true);
             drop(state_guard);
             self.obj().notify("status");
